@@ -145,12 +145,24 @@ requires = ["hatchling", "the-caddie", "uv-dynamic-versioning"]
 [tool.hatch.build.targets.wheel.hooks.caddie-sqla]
 ```
 
-## dbt sources (gen-dbtmodel)
+## dbt properties (gen-dbtmodel)
 
-`gen-dbtmodel` writes `project/dbt/<schema file stem>.yml`: a dbt sources file
-describing the tables of the dbt-built warehouse, with tests inferred from the
-model (`not_null`, `unique`, `accepted_values` for enums, `relationships` for
-foreign keys, URI/CURIE format checks, and `dbt_utils` composite-key checks).
+`gen-dbtmodel` writes two files to `project/dbt/` (`--output-dir`), named
+after the schema file, both describing the tables of the dbt-built warehouse:
+
+| File | Top level | Use it in |
+|---|---|---|
+| `<stem>_sources.yml` | `sources:` (source `cam`) | projects that **read** the warehouse, e.g. the FHIR transforms: `{{ source('cam', 'study') }}` |
+| `<stem>_models.yml` | `models:` with `contract: {enforced: true}` | the project that **builds** the warehouse tables: one model per table, named as the table |
+
+Both carry the same columns, each with a `data_type` (`text`, `integer`,
+`double precision`, ...: names PostgreSQL and DuckDB both accept) and the
+same tests under `data_tests:` (dbt >= 1.8): `not_null`, `unique`,
+`accepted_values` for enums, `relationships` for foreign keys
+(`source('cam', ...)` in the sources file, `ref(...)` in the models file),
+URI/CURIE format checks, and `dbt_utils` composite-key checks. The models
+file's enforced contracts make `dbt build` fail when a model's columns or
+column types drift from the LinkML model.
 
 **Names.** Tables and columns are those of LinkML's SQL generator with case
 dropped and underscores kept (`car_utils.warehouse_name`):
@@ -166,8 +178,7 @@ DuckDB. Abstract and mixin classes get no table, and neither do the linking
 tables generated for their multivalued slots (e.g. `Record_external_id`); pass
 `--include-abstract-tables` to keep them.
 
-**Source name and schema.** The source is named `cam`
-(`--source-name`), so models always read `{{ source('cam', 'study') }}`. Its
+**Source name and schema.** The source is named `cam` (`--source-name`). Its
 schema comes from a dbt var, `{{ var('cam_schema', 'dev_include_access') }}`
 (`--source-schema`; pass `""` to omit it), so each deployment points at its
 own schema without regenerating the file:
@@ -179,3 +190,7 @@ vars:
 ```
 
 or `dbt build --vars '{cam_schema: my_schema}'`.
+
+**Custom tests.** Both files use generic tests that the dbt project has to
+define (`uri_or_curie_format`, `valid_uri_format`, `curie_format`,
+`accepted_id_prefix`) and the `dbt_utils` package.

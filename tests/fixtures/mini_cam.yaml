@@ -46,6 +46,16 @@ classes:
       program:
         range: uriorcurie
         multivalued: true
+      budget:
+        range: float
+      principal_investigator:
+        range: Investigator
+        multivalued: true
+        inlined: false
+  Investigator:
+    attributes:
+      name:
+        required: true
   ActivityDefinition:
     attributes:
       activity_definition_id:
