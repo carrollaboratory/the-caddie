@@ -7,6 +7,7 @@ authors = [
 ]
 requires-python = ">=3.10,<3.14"
 dependencies = [
+    "car-utils @ git+https://github.com/carrollaboratory/car-utils@v0.4.1",
     "hatchling>=1.27.0",
     "httpx>=0.28.1",
     "linkml>=1.9.6, <2.0.0",
@@ -25,6 +26,11 @@ requires = [
 ]
 build-backend = "hatchling.build"
 
+[tool.hatch.metadata]
+# car-utils is not on PyPI; the git URL has to be in the wheel metadata so
+# projects installing the-caddie (common-access-model, cam-factory) resolve it.
+allow-direct-references = true
+
 [tool.hatch.version]
 source = "vcs"
 
@@ -34,6 +40,11 @@ local_scheme = "no-local-version"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/caddie"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
 
 [project.entry-points.hatch]
 # Format: plugin-alias = "module.path"

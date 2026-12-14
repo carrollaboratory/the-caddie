@@ -144,3 +144,38 @@ requires = ["hatchling", "the-caddie", "uv-dynamic-versioning"]
 # Activate the hook
 [tool.hatch.build.targets.wheel.hooks.caddie-sqla]
 ```
+
+## dbt sources (gen-dbtmodel)
+
+`gen-dbtmodel` writes `project/dbt/<schema file stem>.yml`: a dbt sources file
+describing the tables of the dbt-built warehouse, with tests inferred from the
+model (`not_null`, `unique`, `accepted_values` for enums, `relationships` for
+foreign keys, URI/CURIE format checks, and `dbt_utils` composite-key checks).
+
+**Names.** Tables and columns are those of LinkML's SQL generator with case
+dropped and underscores kept (`car_utils.warehouse_name`):
+
+| LinkML SQL generator | Warehouse |
+|---|---|
+| table `AccessPolicy` | `accesspolicy` |
+| table `ActivityDefinition_external_id` | `activitydefinition_external_id` |
+| column `ActivityDefinition_activity_definition_id` | `activitydefinition_activity_definition_id` |
+
+All-lowercase names need no quoting and behave the same in PostgreSQL and
+DuckDB. Abstract and mixin classes get no table, and neither do the linking
+tables generated for their multivalued slots (e.g. `Record_external_id`); pass
+`--include-abstract-tables` to keep them.
+
+**Source name and schema.** The source is named `cam`
+(`--source-name`), so models always read `{{ source('cam', 'study') }}`. Its
+schema comes from a dbt var, `{{ var('cam_schema', 'dev_include_access') }}`
+(`--source-schema`; pass `""` to omit it), so each deployment points at its
+own schema without regenerating the file:
+
+```yaml
+# dbt_project.yml
+vars:
+  cam_schema: dev_include_access
+```
+
+or `dbt build --vars '{cam_schema: my_schema}'`.

@@ -1,0 +1,66 @@
+id: https://example.org/mini-cam
+name: mini_cam
+prefixes:
+  linkml: https://w3id.org/linkml/
+  ex: https://example.org/mini-cam/
+default_prefix: ex
+default_range: string
+imports:
+  - linkml:types
+
+enums:
+  EnumDataUsePermission:
+    permissible_values:
+      DUO:0000004:
+      DUO:0000006:
+
+slots:
+  external_id:
+    range: uriorcurie
+    multivalued: true
+
+classes:
+  Any:
+    class_uri: linkml:Any
+    abstract: true
+  Record:
+    abstract: true
+    slots:
+      - external_id
+  AccessPolicy:
+    attributes:
+      access_policy_id:
+        identifier: true
+      data_use_permission:
+        range: EnumDataUsePermission
+        required: true
+  Study:
+    is_a: Record
+    attributes:
+      study_id:
+        identifier: true
+      study_code:
+        required: true
+      access_policy_id:
+        range: AccessPolicy
+      program:
+        range: uriorcurie
+        multivalued: true
+  ActivityDefinition:
+    attributes:
+      activity_definition_id:
+        identifier: true
+      name:
+        required: true
+    unique_keys:
+      name_key:
+        unique_key_name: name_key
+        unique_key_slots:
+          - name
+  EncounterDefinition:
+    attributes:
+      encounter_definition_id:
+        identifier: true
+      activity_definition_id:
+        range: ActivityDefinition
+        multivalued: true
