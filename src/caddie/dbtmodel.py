@@ -1,8 +1,25 @@
 #!/usr/bin/env python3
 """
-Generate a dbt sources YAML file from a LinkML schema.
+Generate dbt properties files from a LinkML schema.
 
-IMPORTANT: this script generates dbt sources that describe the *relational*
+One run writes two files describing the same warehouse tables, columns and
+tests, for the two kinds of dbt project that use them:
+
+  <schema stem>_sources.yml   `sources:` -- for projects that READ the
+                              warehouse, e.g. FHIR transforms:
+                              {{ source('cam', 'study') }}
+  <schema stem>_models.yml    `models:` -- for the project that BUILDS the
+                              warehouse tables: one model per table, with an
+                              enforced contract (column names and
+                              `data_type`s), so `dbt build` fails when a
+                              model drifts from the LinkML model.
+
+They differ only in the wrapper, the contract, and relationships tests
+pointing at `source('cam', ...)` vs `ref(...)`. Every column carries a
+`data_type` (text, integer, double precision, ...: names PostgreSQL and
+DuckDB share). Tests are written under `data_tests:` (dbt >= 1.8).
+
+IMPORTANT: this script generates dbt properties that describe the *relational*
 (SQL) form of the schema, not the raw LinkML class/slot structure. LinkML's
 SQL DDL generator (`gen-sqltables` / `SQLTableGenerator`) does not map
 classes to tables directly -- it first runs the schema through
@@ -21,6 +38,21 @@ This script runs that same transformer before generating dbt sources, so
 the tables/columns it describes -- and the tests it infers -- match what
 the SQL DDL generator will actually produce, including linking tables you
 did not write by hand in the LinkML schema itself.
+
+Names follow the dbt-built warehouse rather than the DDL: every table and
+column is the SQL generator's name with case dropped and underscores kept
+(`car_utils.warehouse_name`), e.g. table `ActivityDefinition_external_id`
+-> `activitydefinition_external_id`, column
+`ActivityDefinition_activity_definition_id` ->
+`activitydefinition_activity_definition_id`. All-lowercase names need no
+quoting and behave the same in PostgreSQL and DuckDB. Abstract and mixin
+classes get no table, and neither do the linking tables generated for their
+multivalued slots (e.g. `Record_external_id`).
+
+The source has a stable name (`cam` by default), so models always write
+`{{ source('cam', 'study') }}`, and a schema taken from a dbt var
+(`cam_schema`, default `dev_include_access`), so each deployment sets its
+schema without regenerating this file.
 
 Requires the full `linkml` package (not just `linkml_runtime`), since that's
 where RelationalModelTransformer lives. If your project already uses LinkML's
@@ -77,24 +109,26 @@ And per table:
 
 Intended to be run as part of a LinkML project's GitHub release action, e.g.:
 
-    python gen-dbt.py \\
+    gen-dbtmodel \\
         --schema src/mymodel/schema/mymodel.yaml \\
-        --output project/dbt/src_dev_include_access.yml
+        --output-dir project/dbt
 
 If --schema is omitted, the script falls back to auto-detecting
-src/*/schema/*.yaml, matching the original script's behavior.
+src/*/schema/*.yaml, matching the original script's behavior. Files go to
+--output-dir (default project/dbt).
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import yaml
+from car_utils import warehouse_name
 from linkml.transformers.relmodel_transformer import RelationalModelTransformer
 from linkml_runtime.linkml_model.meta import ClassDefinition, SlotDefinition
 from linkml_runtime.utils.schemaview import SchemaView
@@ -103,17 +137,8 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
-def to_snake_case(name: str) -> str:
-    """Converts PascalCase / CamelCase string to snake_case.
-
-    Only used for *table* names: the database lower-cases/snake-cases
-    class names when they become table names, but column/slot names --
-    including the class-name prefixes on generated linking-table backref
-    columns -- are left exactly as LinkML/the relational transformer
-    produced them, so this must not be applied to column names.
-    """
-    s1 = re.sub("(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub("([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+DEFAULT_SOURCE_NAME = "cam"
+DEFAULT_SOURCE_SCHEMA = "{{ var('cam_schema', 'dev_include_access') }}"
 
 
 def annotation_value(slot: SlotDefinition, tag: str) -> str | None:
@@ -272,9 +297,12 @@ def build_column_tests(
     pk_names: list[str],
     view: SchemaView,
     class_to_table: dict[str, str],
-    source_name: str,
+    relationship_to: Callable[[str], str],
 ) -> list[Any]:
-    """Infer a list of dbt column tests for a single transformed-schema attribute."""
+    """Infer a list of dbt column tests for a single transformed-schema attribute.
+
+    `relationship_to(table)` renders a relationships test's `to:`, e.g.
+    `source('cam', 'study')` or `ref('study')`."""
     tests: list[Any] = []
     is_pk = slot.name in pk_names
     is_composite_pk = len(pk_names) > 1
@@ -336,9 +364,9 @@ def build_column_tests(
                     {
                         "relationships": {
                             "arguments": {
-                                "to": f"source('{source_name}', '{target_table}')",
-                                "field": f'"{target_slot_name}"',
-                                "column_name": f'"{slot.name}"',
+                                "to": relationship_to(target_table),
+                                "field": warehouse_name(target_slot_name),
+                                "column_name": warehouse_name(slot.name),
                             }
                         }
                     }
@@ -353,9 +381,9 @@ def build_column_tests(
                     {
                         "relationships": {
                             "arguments": {
-                                "to": f"source('{source_name}', '{target_table}')",
-                                "field": f'"{target_id_slot.name}"',
-                                "column_name": f'"{slot.name}"',
+                                "to": relationship_to(target_table),
+                                "field": warehouse_name(target_id_slot.name),
+                                "column_name": warehouse_name(slot.name),
                             }
                         }
                     }
@@ -387,7 +415,7 @@ def build_table_tests(
             {
                 "dbt_utils.unique_combination_of_columns": {
                     "arguments": {
-                        "combination_of_columns": [f'"{x}"' for x in pk_names]
+                        "combination_of_columns": [warehouse_name(x) for x in pk_names]
                     }
                 }
             }
@@ -402,7 +430,9 @@ def build_table_tests(
                 {
                     "dbt_utils.unique_combination_of_columns": {
                         "arguments": {
-                            "combination_of_columns": [str(s) for s in uk_slots]
+                            "combination_of_columns": [
+                                warehouse_name(str(s)) for s in uk_slots
+                            ]
                         }
                     }
                 }
@@ -424,60 +454,99 @@ def apply_single_slot_unique_keys(
         if set(uk_slots) == set(pk_names):
             continue  # already unique via the PK
         if len(uk_slots) == 1:
-            col = columns_by_name.get(uk_slots[0])
-            if col is not None and "unique" not in col.get("tests", []):
-                col.setdefault("tests", []).append("unique")
+            col = columns_by_name.get(warehouse_name(str(uk_slots[0])))
+            if col is not None and "unique" not in col.get("data_tests", []):
+                col.setdefault("data_tests", []).append("unique")
                 added += 1
     return added
 
 
-def generate_dbt_sources(
-    linkml_schema_path: str,
-    source_name: str = "dev_include_access",
-    source_description: str = "Database schema containing access policy data.",
+# LinkML type (after following `typeof`) -> SQL type for a column's
+# `data_type`. These names mean the same in PostgreSQL and DuckDB. Anything
+# else (string, uri, uriorcurie, custom ID types, enums) is text.
+SQL_TYPES = {
+    "integer": "integer",
+    "float": "double precision",
+    "double": "double precision",
+    "decimal": "numeric",
+    "boolean": "boolean",
+    "date": "date",
+    "datetime": "timestamp",
+    "time": "time",
+}
+
+
+def column_data_type(slot: SlotDefinition, view: SchemaView) -> str:
+    """SQL type of a transformed-schema column. A column whose range is a
+    class is a foreign key and takes the type of that class's identifier."""
+    range_name = str(slot.range) if slot.range else None
+    if range_name in view.all_classes():
+        id_slot = view.get_identifier_slot(range_name)
+        if id_slot is None:
+            id_slot = next(
+                (
+                    s
+                    for s in view.class_induced_slots(range_name)
+                    if is_primary_key_slot(s)
+                ),
+                None,
+            )
+        range_name = (
+            str(id_slot.range) if id_slot is not None and id_slot.range else None
+        )
+    root = resolve_type_root(range_name, view) or range_name
+    return SQL_TYPES.get(str(root), "text")
+
+
+def relational_view(linkml_schema_path: str) -> tuple[SchemaView, SchemaView]:
+    """(original view, relational view). The relational view comes from the
+    same transform LinkML's SQL DDL generator uses, so it describes the
+    actual tables -- including linking tables for multivalued slots that
+    don't exist as classes anywhere in the LinkML schema itself."""
+    original_view = SchemaView(linkml_schema_path)
+    rel_schema = RelationalModelTransformer(original_view).transform().schema
+    return original_view, SchemaView(rel_schema)
+
+
+def build_tables(
+    original_view: SchemaView,
+    view: SchemaView,
+    relationship_to: Callable[[str], str],
     include_abstract: bool = False,
     composite_key_tests: bool = True,
-) -> dict[str, Any]:
-    # 1. Load the LinkML schema and run it through the same relational
-    #    transform LinkML's SQL DDL generator uses, so what we describe
-    #    here matches the actual tables the database will have -- including
-    #    linking tables for multivalued slots that don't exist as classes
-    #    anywhere in the LinkML schema itself.
-    original_view = SchemaView(linkml_schema_path)
-    tr_result = RelationalModelTransformer(original_view).transform()
-    rel_schema = tr_result.schema
-    view = SchemaView(rel_schema)
+) -> list[dict[str, Any]]:
+    """One dbt properties entry per warehouse table: name, description,
+    columns (with `data_type` and `data_tests`) and table-level tests. The
+    same entries serve as source tables and as models."""
+    all_classes: dict[str, ClassDefinition] = view.schema.classes
 
-    all_classes: dict[str, ClassDefinition] = rel_schema.classes
+    # Abstract/mixin classes have no table, and neither do the linking tables
+    # the transformer generates for their multivalued slots (it marks those
+    # concrete, e.g. Record_external_id for abstract Record). A linking table
+    # names its owner as the range of its backref column.
+    abstract = {
+        cname
+        for cname, cdef in original_view.all_classes().items()
+        if cdef.mixin or cdef.abstract
+    }
+
+    def owner(cdef: ClassDefinition) -> str | None:
+        for attr in cdef.attributes.values():
+            if annotation_value(attr, "backref") == "true":
+                return str(attr.range)
+        return None
 
     concrete_classes = {
         cname: cdef
         for cname, cdef in all_classes.items()
-        if include_abstract or not (cdef.mixin or cdef.abstract)
+        if include_abstract
+        or not (cdef.mixin or cdef.abstract or owner(cdef) in abstract)
     }
-    class_to_table = {cname: to_snake_case(cname) for cname in concrete_classes}
+    class_to_table = {cname: warehouse_name(cname) for cname in concrete_classes}
 
-    # 2. Structure the core dbt source wrapper
-    dbt_config: dict[str, Any] = {
-        "version": 2,
-        "sources": [
-            {
-                "name": source_name,
-                "description": source_description,
-                "tables": [],
-            }
-        ],
-    }
-
-    table_count = 0
-    column_count = 0
-    test_count = 0
-
-    # 3. Pull tables/columns from the transformed relational schema
+    tables: list[dict[str, Any]] = []
     for class_name, class_def in concrete_classes.items():
-        table_name = class_to_table[class_name]
         attrs: dict[str, SlotDefinition] = class_def.attributes
-
         pk_names = [str(sn) for sn, s in attrs.items() if is_primary_key_slot(s)]
 
         description = str(class_def.description) if class_def.description else None
@@ -494,49 +563,108 @@ def generate_dbt_sources(
             else:
                 description = f"Table for {class_name}"
 
-        table_info: dict[str, Any] = {
-            "name": table_name,
-            "description": description,
-            "columns": [],
-        }
-
+        columns: list[dict[str, Any]] = []
         for slot_name, slot in attrs.items():
             column_info: dict[str, Any] = {
-                "name": f'"{slot_name!s}"',
+                "name": warehouse_name(str(slot_name)),
                 "description": str(slot.description) if slot.description else "",
+                "data_type": column_data_type(slot, view),
             }
-
             tests = build_column_tests(
-                slot, pk_names, view, class_to_table, source_name
+                slot, pk_names, view, class_to_table, relationship_to
             )
             if tests:
-                column_info["tests"] = tests
-                test_count += len(tests)
+                column_info["data_tests"] = tests
+            columns.append(column_info)
 
-            table_info["columns"].append(column_info)
-            column_count += 1
+        apply_single_slot_unique_keys(class_def, pk_names, columns)
 
-        test_count += apply_single_slot_unique_keys(
-            class_def, pk_names, table_info["columns"]
-        )
-
+        table_info: dict[str, Any] = {
+            "name": class_to_table[class_name],
+            "description": description,
+            "columns": columns,
+        }
         table_tests = build_table_tests(class_def, pk_names, composite_key_tests)
         if table_tests:
-            table_info["tests"] = table_tests
-            test_count += len(table_tests)
+            table_info["data_tests"] = table_tests
+        tables.append(table_info)
 
-        dbt_config["sources"][0]["tables"].append(table_info)
-        table_count += 1
+    return tables
 
-    logger.info(
-        "Generated %d tables, %d columns, %d tests from %s",
-        table_count,
-        column_count,
-        test_count,
-        linkml_schema_path,
+
+def count_tests(tables: list[dict[str, Any]]) -> int:
+    return sum(
+        len(t.get("data_tests", []))
+        + sum(len(c.get("data_tests", [])) for c in t["columns"])
+        for t in tables
     )
 
-    return dbt_config
+
+def generate_dbt_sources(
+    linkml_schema_path: str,
+    source_name: str = DEFAULT_SOURCE_NAME,
+    source_schema: str | None = DEFAULT_SOURCE_SCHEMA,
+    source_description: str = "Database schema containing access policy data.",
+    include_abstract: bool = False,
+    composite_key_tests: bool = True,
+    views: tuple[SchemaView, SchemaView] | None = None,
+) -> dict[str, Any]:
+    """dbt sources file: for projects that read the warehouse tables
+    (`{{ source('cam', 'study') }}`)."""
+    original_view, view = views or relational_view(linkml_schema_path)
+    tables = build_tables(
+        original_view,
+        view,
+        lambda table: f"source('{source_name}', '{table}')",
+        include_abstract,
+        composite_key_tests,
+    )
+    logger.info(
+        "Sources: %d tables, %d tests from %s",
+        len(tables),
+        count_tests(tables),
+        linkml_schema_path,
+    )
+    source: dict[str, Any] = {"name": source_name, "description": source_description}
+    if source_schema:
+        source["schema"] = source_schema
+    source["tables"] = tables
+    return {"version": 2, "sources": [source]}
+
+
+def generate_dbt_models(
+    linkml_schema_path: str,
+    include_abstract: bool = False,
+    composite_key_tests: bool = True,
+    views: tuple[SchemaView, SchemaView] | None = None,
+) -> dict[str, Any]:
+    """dbt models properties file: for the project that builds the warehouse
+    tables. One model per table, named as the table, with an enforced
+    contract, so `dbt build` fails if a model's columns or column types
+    drift from the LinkML model."""
+    original_view, view = views or relational_view(linkml_schema_path)
+    tables = build_tables(
+        original_view,
+        view,
+        lambda table: f"ref('{table}')",
+        include_abstract,
+        composite_key_tests,
+    )
+    logger.info(
+        "Models: %d tables, %d tests from %s",
+        len(tables),
+        count_tests(tables),
+        linkml_schema_path,
+    )
+    models = []
+    for table in tables:
+        model = {k: table[k] for k in ("name", "description")}
+        model["config"] = {"contract": {"enforced": True}}
+        model["columns"] = table["columns"]
+        if "data_tests" in table:
+            model["data_tests"] = table["data_tests"]
+        models.append(model)
+    return {"version": 2, "models": models}
 
 
 def resolve_default_schema_path() -> Path:
@@ -563,17 +691,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "src/*/schema/*.yaml if omitted.",
     )
     parser.add_argument(
-        "--output",
+        "--output-dir",
         type=Path,
-        default="",
-        # default=Path("project/dbt/src_dev_include_access.yml"),
-        help="Path to write the generated dbt sources YAML file.",
+        default=Path("project/dbt"),
+        help="Directory to write <schema stem>_sources.yml and "
+        "<schema stem>_models.yml into. Default: %(default)s.",
     )
     parser.add_argument(
         "--source-name",
-        type=str,
-        # default="dev_include_access",
-        help="dbt source name to use in the generated file.",
+        default=DEFAULT_SOURCE_NAME,
+        help="dbt source name models refer to, as in source('<name>', ...). "
+        "Default: %(default)s.",
+    )
+    parser.add_argument(
+        "--source-schema",
+        default=DEFAULT_SOURCE_SCHEMA,
+        help="Schema the source tables live in; may be Jinja. Pass an empty "
+        "string to omit it (dbt then uses the source name). "
+        "Default: %(default)s.",
     )
     parser.add_argument(
         "--source-description",
@@ -606,31 +741,38 @@ def main(argv: list[str] | None = None) -> int:
         if not schema_path.exists():
             raise FileNotFoundError(f"LinkML schema not found: {schema_path}")
 
-        source_name = args.source_name or schema_path.stem
-        config_dict = generate_dbt_sources(
-            str(schema_path),
-            source_name=source_name,
-            source_description=args.source_description,
-            include_abstract=args.include_abstract_tables,
-            composite_key_tests=args.composite_key_tests,
-        )
+        views = relational_view(str(schema_path))
+        outputs = {
+            "sources": generate_dbt_sources(
+                str(schema_path),
+                source_name=args.source_name,
+                source_schema=args.source_schema or None,
+                source_description=args.source_description,
+                include_abstract=args.include_abstract_tables,
+                composite_key_tests=args.composite_key_tests,
+                views=views,
+            ),
+            "models": generate_dbt_models(
+                str(schema_path),
+                include_abstract=args.include_abstract_tables,
+                composite_key_tests=args.composite_key_tests,
+                views=views,
+            ),
+        }
 
-        output = args.output
-        if str(output) == ".":
-            output = Path("project/dbt/") / f"{source_name}.yml"
-
-        output.parent.mkdir(exist_ok=True, parents=True)
-        with output.open("w") as f:
-            # sort_keys=False preserves the version -> sources hierarchy
-            yaml.dump(
-                config_dict, f, sort_keys=False, default_flow_style=False, width=512
-            )
-
-        logger.info("Successfully generated dbt sources file at %s", output)
+        args.output_dir.mkdir(exist_ok=True, parents=True)
+        for kind, config_dict in outputs.items():
+            output = args.output_dir / f"{schema_path.stem}_{kind}.yml"
+            with output.open("w") as f:
+                # sort_keys=False preserves the version -> sources hierarchy
+                yaml.dump(
+                    config_dict, f, sort_keys=False, default_flow_style=False, width=512
+                )
+            logger.info("Wrote dbt %s file %s", kind, output)
         return 0
 
     except Exception as exc:  # noqa: BLE001 - surface any failure clearly to CI
-        logger.error("Failed to generate dbt sources file: %s", exc)
+        logger.error("Failed to generate dbt files: %s", exc)
         return 1
 
 
